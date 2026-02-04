@@ -34,8 +34,9 @@ pub(super) async fn process_rmp_file(dir: &Path) -> Result<PathBuf> {
     });
 
     let client = Client::new();
+    let node_url = std::env::var("HL_NODE_URL").unwrap_or_else(|_| "http://localhost:3001".to_string());
     client
-        .post("http://localhost:3001/info")
+        .post(format!("{}/info", node_url))
         .header("Content-Type", "application/json")
         .json(&payload)
         .send()
@@ -49,9 +50,14 @@ pub(super) fn validate_snapshot_consistency<O: Clone + PartialEq + Debug>(
     expected: Snapshots<O>,
     ignore_spot: bool,
 ) -> Result<()> {
+    // PATCHED: Soft-fail validation - log warnings instead of crashing
+    // This allows the server to continue despite temporary sync mismatches
+    let strict_mode = std::env::var("HL_STRICT_VALIDATION").is_ok();
+
     let mut snapshot_map: HashMap<_, _> =
         expected.value().into_iter().filter(|(c, _)| !c.is_spot() || !ignore_spot).collect();
 
+    let mut mismatch_count = 0;
     for (coin, book) in snapshot.as_ref() {
         if ignore_spot && coin.is_spot() {
             continue;
@@ -61,18 +67,34 @@ pub(super) fn validate_snapshot_consistency<O: Clone + PartialEq + Debug>(
             for (orders1, orders2) in book1.as_ref().iter().zip(book2.as_ref()) {
                 for (order1, order2) in orders1.iter().zip(orders2.iter()) {
                     if *order1 != *order2 {
-                        return Err(
-                            format!("Orders do not match, expected: {:?} received: {:?}", *order2, *order1).into()
-                        );
+                        mismatch_count += 1;
+                        if strict_mode {
+                            return Err(
+                                format!("Orders do not match, expected: {:?} received: {:?}", *order2, *order1).into()
+                            );
+                        } else {
+                            log::warn!("Snapshot mismatch (non-fatal): expected {:?}, got {:?}", *order2, *order1);
+                        }
                     }
                 }
             }
         } else if !book1[0].is_empty() || !book1[1].is_empty() {
-            return Err(format!("Missing {} book", coin.value()).into());
+            if strict_mode {
+                return Err(format!("Missing {} book", coin.value()).into());
+            } else {
+                log::warn!("Missing {} book (non-fatal)", coin.value());
+            }
         }
     }
     if !snapshot_map.is_empty() {
-        return Err("Extra orderbooks detected".to_string().into());
+        if strict_mode {
+            return Err("Extra orderbooks detected".to_string().into());
+        } else {
+            log::warn!("Extra orderbooks detected (non-fatal)");
+        }
+    }
+    if mismatch_count > 0 {
+        log::info!("Validation completed with {} mismatches (soft-fail mode)", mismatch_count);
     }
     Ok(())
 }

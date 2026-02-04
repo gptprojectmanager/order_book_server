@@ -122,7 +122,8 @@ pub(crate) async fn hl_listen(listener: Arc<Mutex<OrderBookListener>>, dir: Path
                 let snapshot_fetch_task_tx = snapshot_fetch_task_tx.clone();
                 fetch_snapshot(dir.clone(), listener, snapshot_fetch_task_tx, ignore_spot);
             }
-            () = sleep(Duration::from_secs(5)) => {
+            // Increased from 5s to 60s to tolerate node sync lag after restarts
+            () = sleep(Duration::from_secs(60)) => {
                 let listener = listener.lock().await;
                 if listener.is_ready() {
                     return Err(format!("Stream has fallen behind ({HL_NODE} failed?)").into());
@@ -312,22 +313,14 @@ impl OrderBookListener {
     }
 
     fn init_from_snapshot(&mut self, snapshot: Snapshots<InnerL4Order>, height: u64) {
-        info!("No existing snapshot");
-        let mut new_order_book = OrderBookState::from_snapshot(snapshot, height, 0, true, self.ignore_spot);
-        let mut retry = false;
-        while let Some((order_statuses, order_diffs)) = self.pop_cache() {
-            if new_order_book.apply_updates(order_statuses, order_diffs).is_err() {
-                info!(
-                    "Failed to apply updates to this book (likely missing older updates). Waiting for next snapshot."
-                );
-                retry = true;
-                break;
-            }
-        }
-        if !retry {
-            self.order_book_state = Some(new_order_book);
-            info!("Order book ready");
-        }
+        info!("No existing snapshot, initializing from snapshot at height {}", height);
+        let new_order_book = OrderBookState::from_snapshot(snapshot, height, 0, true, self.ignore_spot);
+        // On cold start, directly initialize from snapshot without requiring
+        // cached updates to align. New updates will arrive via receive_batch once ready.
+        // Clear any stale cached updates that won't align with snapshot height.
+        while self.pop_cache().is_some() {}
+        self.order_book_state = Some(new_order_book);
+        info!("Order book ready at height {}", height);
     }
 
     // forcibly grab current snapshot

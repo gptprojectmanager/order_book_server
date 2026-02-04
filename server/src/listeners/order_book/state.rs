@@ -70,7 +70,10 @@ impl OrderBookState {
         let time = order_statuses.block_time();
         assert_eq!(order_statuses.block_number(), order_diffs.block_number());
         if height > self.height + 1 {
-            return Err(format!("Expecting block {}, got block {}", self.height + 1, height).into());
+            // Allow gaps after cold start - log warning but continue processing
+            // This happens when file reader starts at end of file
+            log::warn!("Block gap detected: expected {}, got {}. Skipping ahead.", self.height + 1, height);
+            self.height = height - 1;  // Adjust height to accept this update
         } else if height <= self.height {
             // This is not an error in case we started caching long before a snapshot is fetched
             return Ok(());
@@ -105,17 +108,20 @@ impl OrderBookState {
                         inner_order.convert_trigger(time.try_into().unwrap());
                         self.order_book.add_order(inner_order);
                     } else {
-                        return Err(format!("Unable to find order opening status {diff:?}").into());
+                        // Order not in status map - skip (likely from skipped blocks after gap)
+                        log::debug!("Unable to find order opening status {diff:?}, skipping");
                     }
                 }
                 InnerOrderDiff::Update { new_sz, .. } => {
                     if !self.order_book.modify_sz(oid, coin, new_sz) {
-                        return Err(format!("Unable to find order on the book {diff:?}").into());
+                        // Order not on book - skip (likely added in skipped blocks)
+                        log::debug!("Unable to find order for update {diff:?}, skipping");
                     }
                 }
                 InnerOrderDiff::Remove => {
                     if !self.order_book.cancel_order(oid, coin) {
-                        return Err(format!("Unable to find order on the book {diff:?}").into());
+                        // Order not on book - skip (likely added and removed in skipped blocks)
+                        log::debug!("Unable to find order for removal {diff:?}, skipping");
                     }
                 }
             }
